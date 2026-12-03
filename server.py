@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import base64
 import fnmatch
+import functools
+import heapq
 import hmac
 import json
 import logging
@@ -20,6 +22,7 @@ from functools import cache
 from itertools import islice
 from typing import Any
 
+import anyio
 import httpx
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.sql import (
@@ -28,6 +31,7 @@ from databricks.sdk.service.sql import (
     StatementState,
 )
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 
 HOST = os.environ.get("HOST", "127.0.0.1")  # remote: set HOST eksplisit, taruh di belakang proxy TLS
@@ -36,6 +40,7 @@ MAX_CELL = 200
 OPS = {"=", "!=", "<", "<=", ">", ">=", "IN", "IS NULL", "IS NOT NULL"}
 MAX_IN_VALUES = 100
 MIN_API_KEY_LEN = 32
+TOOL_THREADS = 20  # samakan dengan pool koneksi WorkspaceClient
 
 audit = logging.getLogger("mody_mcp.audit")
 
@@ -56,6 +61,32 @@ class AuditedFastMCP(FastMCP):
 
 
 mcp = AuditedFastMCP("mody-mcp", host=HOST, port=PORT, stateless_http=True, json_response=True)
+
+
+@cache
+def tool_limiter() -> anyio.CapacityLimiter:
+    return anyio.CapacityLimiter(TOOL_THREADS)
+
+
+def threaded(register: Any) -> Any:
+    """Daftarkan tool sync sebagai async yang jalan di thread, supaya I/O blocking tidak menahan event loop.
+
+    Fungsi asli dikembalikan apa adanya (tetap sync) untuk dipanggil langsung, misalnya oleh tes.
+    """
+
+    def decorate(fn: Any) -> Any:
+        @functools.wraps(fn)
+        async def run(*args: Any, **kwargs: Any) -> Any:
+            return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs), limiter=tool_limiter())
+
+        register(run)
+        return fn
+
+    return decorate
+
+
+read_tool = threaded(mcp.tool(annotations=ToolAnnotations(readOnlyHint=True)))
+write_tool = threaded(mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False)))
 
 
 @cache
@@ -109,7 +140,7 @@ def columns_table(columns: list[Any] | None) -> str:
 # ---------- metadata ----------
 
 
-@mcp.tool()
+@read_tool
 def list_catalogs() -> str:
     """Daftar catalog Unity Catalog yang bisa diakses. Mulai dari sini kalau belum tahu nama catalog."""
     allowed = allowed_catalogs()
@@ -117,7 +148,7 @@ def list_catalogs() -> str:
     return md_table(["catalog", "comment"], rows)
 
 
-@mcp.tool()
+@read_tool
 def list_schemas(catalog: str) -> str:
     """Daftar schema di satu catalog, dengan komentarnya."""
     check_catalog(catalog)
@@ -125,7 +156,7 @@ def list_schemas(catalog: str) -> str:
     return f"Schema di {catalog} ({len(rows)}):\n" + md_table(["schema", "comment"], rows)
 
 
-@mcp.tool()
+@read_tool
 def list_tables(catalog: str, schema: str, include_columns: bool = False) -> str:
     """Daftar tabel di satu schema. include_columns=True menambahkan kolom tiap tabel (output lebih panjang)."""
     check_catalog(catalog)
@@ -139,7 +170,7 @@ def list_tables(catalog: str, schema: str, include_columns: bool = False) -> str
     return out
 
 
-@mcp.tool()
+@read_tool
 def describe_table(full_name: str) -> str:
     """Struktur lengkap satu tabel: tipe, format, owner, komentar, dan semua kolom. full_name = catalog.schema.table."""
     split_full_name(full_name)
@@ -231,6 +262,8 @@ def run_query(sql: str, params: dict[str, str]) -> str:
     if state != StatementState.SUCCEEDED:
         error = resp.status.error.message if resp.status and resp.status.error else "tanpa pesan"
         raise RuntimeError(f"Query {state.value if state else 'UNKNOWN'}: {error}")
+    if resp.result and resp.result.next_chunk_index is not None:
+        raise RuntimeError("Hasil query terlalu besar untuk satu chunk. Kurangi kolom atau limit")
     headers = [c.name for c in resp.manifest.schema.columns]
     rows = (resp.result.data_array if resp.result else None) or []
     return f"{len(rows)} baris\n" + md_table(headers, rows)
@@ -238,18 +271,18 @@ def run_query(sql: str, params: dict[str, str]) -> str:
 
 def query(full_name: str, **kwargs: Any) -> str:
     split_full_name(full_name)
-    table = ws().tables.get(full_name=full_name)
-    known = {c.name for c in table.columns or []}
+    needs_columns = any(kwargs.get(k) for k in ("columns", "filters", "order_by"))
+    known = {c.name for c in ws().tables.get(full_name=full_name).columns or []} if needs_columns else set()
     return run_query(*build_query(full_name, known, **kwargs))
 
 
-@mcp.tool()
+@read_tool
 def preview_table(full_name: str, limit: int = 20) -> str:
     """Contoh baris dari satu tabel. full_name = catalog.schema.table. limit dibatasi MAX_ROWS server."""
     return query(full_name, limit=limit)
 
 
-@mcp.tool()
+@read_tool
 def query_table(
     full_name: str,
     columns: list[str] | None = None,
@@ -309,7 +342,7 @@ def check_experiment(name: str) -> None:
         raise ValueError(f"Experiment '{name}' tidak diizinkan. Harus berawalan '{prefix}'")
 
 
-@mcp.tool()
+@read_tool
 def search_runs(
     experiment_path: str,
     filter: str = "",
@@ -350,7 +383,7 @@ def search_runs(
     )
 
 
-@mcp.tool()
+@read_tool
 def get_run(run_id: str) -> str:
     """Detail satu run MLflow: params, metrics, dan tags (tanpa tag sistem mlflow.*)."""
     run = ws().experiments.get_run(run_id).run
@@ -370,7 +403,7 @@ def get_run(run_id: str) -> str:
     )
 
 
-@mcp.tool()
+@read_tool
 def list_model_versions(full_name: str, limit: int = 20) -> str:
     """Versi model Unity Catalog beserta alias (misalnya champion), terbaru dulu. full_name = catalog.schema.model.
 
@@ -381,11 +414,13 @@ def list_model_versions(full_name: str, limit: int = 20) -> str:
     aliases: dict[int, list[str]] = {}
     for a in model.aliases or []:
         aliases.setdefault(int(a.version_num), []).append(a.alias_name)
-    versions = sorted(ws().model_versions.list(full_name), key=lambda v: int(v.version), reverse=True)
+    # urutan dari API tidak dijamin, jadi semua versi tetap dibaca; halaman 1000 menekan jumlah request
+    versions = heapq.nlargest(clamp(limit), ws().model_versions.list(full_name, max_results=1000),
+                              key=lambda v: int(v.version))
     rows = [
         [v.version, ", ".join(aliases.get(int(v.version), [])), v.run_id,
          v.status.value if v.status else None, ts(v.created_at), v.comment]
-        for v in versions[: clamp(limit)]
+        for v in versions
     ]
     return f"{len(rows)} versi {full_name}\n" + md_table(
         ["version", "aliases", "run_id", "status", "created", "comment"], rows
@@ -433,7 +468,7 @@ def job_params(run: Any) -> dict[str, str]:
     return {p.name: p.value if p.value is not None else p.default for p in run.job_parameters or []}
 
 
-@mcp.tool()
+@read_tool
 def list_job_runs(job_name: str, limit: int = 10) -> str:
     """Run terakhir satu job, misalnya mody_train_dev. Kolom overrides berisi parameter yang diubah dari default."""
     check_job_name(job_name)
@@ -450,7 +485,7 @@ def list_job_runs(job_name: str, limit: int = 10) -> str:
     return f"{len(rows)} run {job_name}\n" + md_table(["run_id", "state", "start", "durasi", "trigger", "overrides"], rows)
 
 
-@mcp.tool()
+@read_tool
 def get_job_run(run_id: int) -> str:
     """Status satu run job dan tiap task-nya. Pakai task_run_id dari sini di get_task_output untuk melihat error.
 
@@ -482,7 +517,7 @@ def get_job_run(run_id: int) -> str:
     )
 
 
-@mcp.tool()
+@read_tool
 def get_task_output(task_run_id: int) -> str:
     """Error dan stack trace satu task (task_run_id dari get_job_run). Trace dipotong ke bagian akhir."""
     out = ws().jobs.get_run_output(task_run_id)
@@ -566,10 +601,17 @@ def gh_call(method: str, path: str, **kwargs: Any) -> httpx.Response:
     """Panggil REST API GitHub untuk GITHUB_REPO. path relatif terhadap /repos/<owner>/<name>."""
     resp = gh().request(method, f"/repos/{github_repo()}{path}", **kwargs)
     if resp.is_error:
-        is_json = "json" in resp.headers.get("content-type", "")
-        message = resp.json().get("message", "") if is_json else resp.text[:200]
-        raise GitHubError(resp.status_code, f"GitHub {method} {path}: {resp.status_code} {message}")
+        raise_github(resp, method, path)
     return resp
+
+
+def raise_github(resp: httpx.Response, method: str, path: str) -> None:
+    resp.read()
+    try:
+        message = resp.json().get("message", "")
+    except ValueError:
+        message = resp.text[:200]
+    raise GitHubError(resp.status_code, f"GitHub {method} {path}: {resp.status_code} {message}")
 
 
 def check_relative(path: str) -> None:
@@ -611,7 +653,7 @@ def ref_params(ref: str) -> dict[str, str] | None:
     return {"ref": ref} if ref else None
 
 
-@mcp.tool()
+@read_tool
 def github_list_files(path: str = "", ref: str = "") -> str:
     """Isi satu folder di repo. path kosong = root. ref = branch atau commit, kosong = branch utama.
 
@@ -629,7 +671,7 @@ def github_list_files(path: str = "", ref: str = "") -> str:
     return f"{len(rows)} entri di /{path}\n" + md_table(["type", "path", "size", "editable"], rows)
 
 
-@mcp.tool()
+@read_tool
 def github_read_file(path: str, ref: str = "") -> str:
     """Isi satu file teks di repo. ref = branch atau commit, kosong = branch utama. File panjang dipotong."""
     check_relative(path)
@@ -649,7 +691,7 @@ def github_read_file(path: str, ref: str = "") -> str:
     )
 
 
-@mcp.tool()
+@write_tool
 def github_create_branch(branch: str) -> str:
     """Buat branch agent dari ujung branch utama. Gagal kalau branch sudah ada (tidak pernah menimpa)."""
     check_branch(branch)
@@ -661,7 +703,7 @@ def github_create_branch(branch: str) -> str:
     gh_call("POST", "/git/refs", json={"ref": f"refs/heads/{branch}", "sha": sha})
     return f"Branch {branch} dibuat dari {base_branch()} ({sha[:12]})"
 
-@mcp.tool()
+@write_tool
 def github_commit_files(branch: str, message: str, files: list[FileChange]) -> str:
     """Satu commit berisi satu atau beberapa file ke branch agent. Branch dibuat dari branch utama kalau belum ada.
 
@@ -713,7 +755,7 @@ def agent_pr(number: int) -> dict[str, Any]:
     return pr
 
 
-@mcp.tool()
+@write_tool
 def github_create_pr(branch: str, title: str, body: str) -> str:
     """Buka draft pull request dari branch agent ke branch utama. Ready for review, review, dan merge oleh manusia."""
     check_branch(branch)
@@ -723,7 +765,7 @@ def github_create_pr(branch: str, title: str, body: str) -> str:
     return f"PR #{pr['number']} dibuka (draft): {pr['html_url']}"
 
 
-@mcp.tool()
+@write_tool
 def github_update_pr(number: int, title: str | None = None, body: str | None = None) -> str:
     """Ubah judul atau deskripsi PR milik agent, misalnya menambah metrik dan run_id MLflow hasil training."""
     changes = {k: v for k, v in {"title": title, "body": body}.items() if v is not None}
@@ -734,7 +776,7 @@ def github_update_pr(number: int, title: str | None = None, body: str | None = N
     return f"PR #{number} diperbarui: {pr['html_url']}"
 
 
-@mcp.tool()
+@read_tool
 def github_pr_status(number: int) -> str:
     """Status PR dan check CI di commit terakhirnya. job_id check yang gagal dipakai di github_ci_log."""
     pr = agent_pr(number)
@@ -751,12 +793,25 @@ def github_pr_status(number: int) -> str:
     )
 
 
-@mcp.tool()
+@read_tool
 def github_ci_log(job_id: int) -> str:
     """Bagian akhir log satu job GitHub Actions (job_id dari github_pr_status), tanpa timestamp dan kode warna."""
-    check_branch(gh_call("GET", f"/actions/jobs/{job_id}").json().get("head_branch") or "")
-    log = LOG_TIMESTAMP.sub("", plain(gh_call("GET", f"/actions/jobs/{job_id}/logs").text))
-    if len(log) > TRACE_TAIL:
+    job = gh_call("GET", f"/actions/jobs/{job_id}").json()
+    check_branch(job.get("head_branch") or "")
+    run = gh_call("GET", f"/actions/runs/{int(job['run_id'])}").json()
+    if (run.get("head_repository") or {}).get("full_name") != github_repo():
+        raise ValueError(f"Job {job_id} berasal dari fork, tidak diizinkan")
+    # stream: simpan hanya ekor mentah, log Actions bisa puluhan MB
+    tail = bytearray()
+    path = f"/actions/jobs/{job_id}/logs"
+    with gh().stream("GET", f"/repos/{github_repo()}{path}") as resp:
+        if resp.is_error:
+            raise_github(resp, "GET", path)
+        for chunk in resp.iter_bytes():
+            tail += chunk
+            del tail[: -TRACE_TAIL * 8]
+    log = LOG_TIMESTAMP.sub("", plain(tail.decode("utf-8", "replace")))
+    if len(log) > TRACE_TAIL or len(tail) == TRACE_TAIL * 8:
         log = "...\n" + log[-TRACE_TAIL:]
     return f"## log job {job_id}\n```\n{log or '(kosong)'}\n```"
 

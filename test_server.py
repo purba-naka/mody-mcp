@@ -32,7 +32,7 @@ class FakeWs:
             self.sent = kw
             return NS(status=NS(state=server.StatementState.SUCCEEDED, error=None),
                       manifest=NS(schema=NS(columns=[NS(name="scope")])),
-                      result=NS(data_array=[["production"], ["a|b\nc" + "x" * 300]]))
+                      result=NS(data_array=[["production"], ["a|b\nc" + "x" * 300]], next_chunk_index=None))
 
         self.statement_execution = NS(execute_statement=execute_statement)
 
@@ -111,6 +111,38 @@ def test_query_table_runs_and_formats(fake):
     assert "IDENTIFIER(:f0) = :v0" in fake.sent["statement"]
     assert out.startswith("2 baris")
     assert "a\\|b c" in out and "..." in out  # pipe di-escape, newline dibuang, sel panjang dipotong
+
+
+def test_preview_skips_table_metadata(fake):
+    fake.tables = NS(get=lambda full_name: pytest.fail("tables.get tidak perlu untuk preview"))
+    assert "2 baris" in server.preview_table(TBL)
+
+
+def test_query_fails_on_multi_chunk_result(fake):
+    original = fake.statement_execution.execute_statement
+    def chunked(**kw):
+        resp = original(**kw)
+        resp.result.next_chunk_index = 1
+        return resp
+    fake.statement_execution = NS(execute_statement=chunked)
+    with pytest.raises(RuntimeError, match="satu chunk"):
+        server.preview_table(TBL)
+
+
+def test_tools_run_off_event_loop(monkeypatch):
+    import asyncio
+    import time
+
+    tool = server.mcp._tool_manager.get_tool("list_catalogs")
+    slow = lambda: time.sleep(0.5) or "ok"
+    monkeypatch.setattr(server, "ws", lambda: NS(catalogs=NS(list=lambda: slow() and [])))
+
+    async def run():
+        start = time.monotonic()
+        await asyncio.gather(*[server.mcp.call_tool("list_catalogs", {}) for _ in range(4)])
+        return time.monotonic() - start
+
+    assert tool.is_async and asyncio.run(run()) < 1.2
 
 
 def test_query_table_rejects_unknown_column(fake):
@@ -233,7 +265,7 @@ def mlflow_fake(fake):
         get_run=lambda run_id: NS(run=mlflow_run(run_id, experiment_id="2" if run_id == "foreign" else "1")),
     )
     fake.registered_models = NS(get=lambda name, include_aliases: NS(aliases=[NS(alias_name="champion", version_num=6)]))
-    fake.model_versions = NS(list=lambda name: iter([
+    fake.model_versions = NS(list=lambda name, max_results=None: iter([
         NS(version=str(v), run_id=f"r{v}", status=NS(value="READY"), created_at=T0, comment=None) for v in (5, 6, 7)
     ]))
     return fake
@@ -356,6 +388,8 @@ class FakeGitHub:
         self.branches = {"main": "sha-main"}
         self.writes = []
         self.job_branch = "agent/tune"
+        self.run_repo = REPO
+        self.log = "2026-11-03T01:02:03.4567890Z \x1b[31mFAILED\x1b[0m test_x\n"
         self.pr = {"number": 7, "title": "tune", "state": "open", "draft": True, "merged": False, "mergeable": True,
                    "html_url": "https://github.com/pr/7",
                    "head": {"ref": "agent/tune", "sha": "abc123def4567890", "repo": {"full_name": REPO}},
@@ -391,9 +425,11 @@ class FakeGitHub:
                 {"name": "test", "status": "completed", "conclusion": "failure", "id": 99}]},
         }
         if (method, path) == ("GET", "/actions/jobs/99"):
-            return httpx.Response(200, json={"id": 99, "head_branch": self.job_branch})
+            return httpx.Response(200, json={"id": 99, "run_id": 5, "head_branch": self.job_branch})
+        if (method, path) == ("GET", "/actions/runs/5"):
+            return httpx.Response(200, json={"id": 5, "head_repository": {"full_name": self.run_repo}})
         if (method, path) == ("GET", "/actions/jobs/99/logs"):
-            return httpx.Response(200, text="2026-11-03T01:02:03.4567890Z \x1b[31mFAILED\x1b[0m test_x\n")
+            return httpx.Response(200, text=self.log)
         if (method, path) in routes:
             return httpx.Response(200, json=routes[(method, path)])
         return httpx.Response(404, json={"message": "Not Found"})
@@ -550,6 +586,27 @@ def test_ci_log_rejects_non_agent_job(github, branch):
         server.github_ci_log(99)
 
 
+def test_ci_log_rejects_fork_job(github):
+    github.run_repo = "evil/fork"
+    with pytest.raises(ValueError, match="fork"):
+        server.github_ci_log(99)
+
+
+def test_ci_log_keeps_only_tail_of_large_log(github):
+    github.log = "".join(f"2026-11-03T01:02:03.4567890Z line {i}\n" for i in range(200_000)) + "LAST\n"
+    out = server.github_ci_log(99)
+    assert out.count("\n") < 300 and "line 199999" in out and "LAST" in out and "line 0\n" not in out
+    assert "...\n" in out and "2026-11-03T" not in out
+
+
 def test_github_error_reported(github):
     with pytest.raises(server.GitHubError, match="404 Not Found"):
         server.github_read_file("src/missing.py")
+
+
+def test_tool_annotations():
+    import asyncio
+
+    tools = {t.name: t.annotations for t in asyncio.run(server.mcp.list_tools())}
+    writes = {n for n, a in tools.items() if not a.readOnlyHint}
+    assert writes == {"github_create_branch", "github_commit_files", "github_create_pr", "github_update_pr"}
